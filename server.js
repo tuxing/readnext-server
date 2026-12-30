@@ -6,7 +6,7 @@ const path = require('path');
 const zlib = require('zlib');
 const mongoose = require('mongoose');
 
-const VERSION = '1.5.2';
+const VERSION = '1.5.3';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const DB_FILE = path.join(__dirname, 'db.json');
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -738,6 +738,35 @@ app.get('/api/stats/:namespace', requireDbReady, validateApiPin, async (req, res
     } catch (e) {
         console.error('[Stats] Error:', e);
         return res.status(500).json({ error: e.message });
+    }
+});
+
+// --- RESET NAMESPACE ENDPOINT (Wipes server DB cleanly before re-seeding from clean backup) ---
+app.post('/api/reset/:namespace', requireDbReady, validateApiPin, async (req, res) => {
+    try {
+        const { namespace } = req.params;
+        if (!req.body || req.body.confirm !== 'RESET') {
+            return res.status(400).json({ success: false, error: 'Missing confirm: "RESET"' });
+        }
+
+        let deletedArticles = 0;
+        if (mongoReady) {
+            const delRes = await Article.deleteMany({ namespace });
+            deletedArticles = delRes.deletedCount || 0;
+            await NamespaceMeta.deleteOne({ namespace });
+        } else {
+            const nsMap = localIndex.get(namespace);
+            deletedArticles = nsMap ? nsMap.size : 0;
+            localIndex.delete(namespace);
+            localMeta.delete(namespace);
+            flushLocalDbSync();
+        }
+
+        console.log(`[${namespace}] RESET complete: deleted ${deletedArticles} articles and aliases`);
+        return res.json({ success: true, namespace, deletedArticles });
+    } catch (e) {
+        console.error('[Reset] Error:', e);
+        return res.status(500).json({ success: false, error: e.message });
     }
 });
 

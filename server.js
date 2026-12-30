@@ -6,7 +6,7 @@ const path = require('path');
 const zlib = require('zlib');
 const mongoose = require('mongoose');
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const DB_FILE = path.join(__dirname, 'db.json');
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -76,18 +76,40 @@ ArticleSchema.index({ namespace: 1, updatedAt: 1, id: 1 });
 
 const Article = mongoose.model('Article', ArticleSchema);
 
+// Namespace-level metadata (e.g. folder display aliases)
+const NamespaceMetaSchema = new mongoose.Schema({
+    namespace: { type: String, required: true, unique: true },
+    aliases: { type: Object, default: {} },
+    aliasesUpdatedAt: { type: Number, default: 0 }
+}, { strict: false });
+
+const NamespaceMeta = mongoose.model('NamespaceMeta', NamespaceMetaSchema);
+
 // --- LOCAL FILE STORAGE (O(1) Map Index + Debounced Atomic Writes) ---
 let db = { articles: [] };
 // namespace -> Map<id, { serverUpdatedAt: number, data: object }>
 const localIndex = new Map();
+// namespace -> { aliases: Object, aliasesUpdatedAt: number }
+const localMeta = new Map();
 let saveTimer = null;
 let saveInFlight = false;
 let savePending = false;
 
 function buildLocalIndex() {
     localIndex.clear();
+    localMeta.clear();
+    if (db.__meta__ && typeof db.__meta__ === 'object') {
+        for (const [ns, meta] of Object.entries(db.__meta__)) {
+            if (meta && typeof meta === 'object') {
+                localMeta.set(ns, {
+                    aliases: (meta.aliases && typeof meta.aliases === 'object') ? { ...meta.aliases } : {},
+                    aliasesUpdatedAt: Number(meta.aliasesUpdatedAt || 0)
+                });
+            }
+        }
+    }
     for (const [ns, list] of Object.entries(db)) {
-        if (!Array.isArray(list)) continue;
+        if (ns === '__meta__' || !Array.isArray(list)) continue;
         const map = new Map();
         for (let i = 0; i < list.length; i++) {
             const item = list[i];
@@ -118,6 +140,12 @@ function serializeLocalDb() {
             arr.push(rec.data);
         }
         out[ns] = arr;
+    }
+    if (localMeta.size > 0) {
+        out.__meta__ = {};
+        for (const [ns, meta] of localMeta.entries()) {
+            out.__meta__[ns] = meta;
+        }
     }
     return JSON.stringify(out);
 }
@@ -248,14 +276,29 @@ function resolveArticleMerge(existingData, rawIncoming, serverNow) {
 
     const existingTs = Number(existingData.updatedAt || existingData.savedAt || 0);
     const existingContent = typeof existingData.content === 'string' ? existingData.content : '';
+    const existingContentTs = Number(existingData.contentUpdatedAt || 0);
+    const incomingContentTs = Number(incoming.contentUpdatedAt || 0);
 
     const serverComplete = existingContent.length >= CONTENT_THRESHOLD;
     const clientComplete = incomingContent.length >= CONTENT_THRESHOLD;
+    const serverHasImages = existingContent.includes('data:image/');
+    const clientHasImages = incomingContent.includes('data:image/');
 
-    // 1. Content Healing: server has incomplete content, client brings full content (and isn't deleting)
-    if (!serverComplete && clientComplete && !incoming.deleted) {
+    // 1. Content Healing:
+    //    (a) server has incomplete content, client brings full content; OR
+    //    (b) server lacks embedded images while client has embedded images (and server wasn't explicitly compressed/edited later)
+    if (!incoming.deleted && (
+        (!serverComplete && clientComplete) ||
+        (!serverHasImages && clientHasImages && (existingContentTs === 0 || incomingContentTs >= existingContentTs))
+    )) {
         const healedTs = Math.max(incomingTs, existingTs + 1, serverNow);
-        const merged = { ...existingData, ...incoming, content: incomingContent, updatedAt: healedTs };
+        const merged = {
+            ...existingData,
+            ...incoming,
+            content: incomingContent,
+            contentUpdatedAt: Math.max(incomingContentTs, existingContentTs),
+            updatedAt: healedTs
+        };
         return {
             action: 'upsert',
             mergedItem: merged,
@@ -270,9 +313,20 @@ function resolveArticleMerge(existingData, rawIncoming, serverNow) {
         return { action: 'skip' };
     }
 
-    // 3. Content Protection: server has complete content, client pushed metadata-only or short content
-    if (serverComplete && !clientComplete && !incoming.deleted) {
-        const merged = { ...existingData, ...incoming, content: existingContent, updatedAt: incomingTs };
+    // 3. Content & Image Protection:
+    //    (a) server has complete content while client pushed metadata-only/short content; OR
+    //    (b) server has embedded images while client pushed image-stripped HTML without a newer explicit contentUpdatedAt
+    if (!incoming.deleted && (
+        (serverComplete && !clientComplete) ||
+        (serverComplete && serverHasImages && !clientHasImages && incomingContentTs <= existingContentTs)
+    )) {
+        const merged = {
+            ...existingData,
+            ...incoming,
+            content: existingContent,
+            contentUpdatedAt: existingContentTs || incomingContentTs,
+            updatedAt: incomingTs
+        };
         return {
             action: 'upsert',
             mergedItem: merged,
@@ -294,6 +348,74 @@ function resolveArticleMerge(existingData, rawIncoming, serverNow) {
         healed: false,
         protectedContent: false
     };
+}
+
+// Merge incoming folderAliases with server namespace metadata
+async function syncNamespaceAliases(namespace, incomingAliases) {
+    let existing = { aliases: {}, aliasesUpdatedAt: 0 };
+
+    if (mongoReady) {
+        const doc = await NamespaceMeta.findOne({ namespace }, { aliases: 1, aliasesUpdatedAt: 1, _id: 0 }).lean();
+        if (doc) {
+            existing = {
+                aliases: (doc.aliases && typeof doc.aliases === 'object') ? { ...doc.aliases } : {},
+                aliasesUpdatedAt: Number(doc.aliasesUpdatedAt || 0)
+            };
+        }
+    } else {
+        const rec = localMeta.get(namespace);
+        if (rec) {
+            existing = { aliases: { ...rec.aliases }, aliasesUpdatedAt: rec.aliasesUpdatedAt };
+        }
+    }
+
+    if (incomingAliases && typeof incomingAliases === 'object') {
+        const inMap = (incomingAliases.map && typeof incomingAliases.map === 'object')
+            ? incomingAliases.map
+            : incomingAliases;
+        const inTs = Number(incomingAliases.updatedAt || 0);
+        const inKeys = Object.keys(inMap).filter(k => typeof inMap[k] === 'string' && inMap[k].trim());
+
+        if (inKeys.length > 0) {
+            let changed = false;
+            const mergedMap = { ...existing.aliases };
+
+            if (inTs >= existing.aliasesUpdatedAt) {
+                // Newer alias map: merge keys, letting incoming overwrite conflicts
+                for (const k of inKeys) {
+                    if (mergedMap[k] !== inMap[k]) {
+                        mergedMap[k] = inMap[k];
+                        changed = true;
+                    }
+                }
+            } else {
+                // Older alias map: only fill keys missing on server
+                for (const k of inKeys) {
+                    if (!mergedMap[k]) {
+                        mergedMap[k] = inMap[k];
+                        changed = true;
+                    }
+                }
+            }
+
+            if (changed) {
+                const newTs = Math.max(existing.aliasesUpdatedAt, inTs, Date.now());
+                existing = { aliases: mergedMap, aliasesUpdatedAt: newTs };
+                if (mongoReady) {
+                    await NamespaceMeta.updateOne(
+                        { namespace },
+                        { $set: { aliases: mergedMap, aliasesUpdatedAt: newTs } },
+                        { upsert: true }
+                    );
+                } else {
+                    localMeta.set(namespace, existing);
+                    scheduleLocalSave();
+                }
+            }
+        }
+    }
+
+    return { map: existing.aliases, updatedAt: existing.aliasesUpdatedAt };
 }
 
 // Helper to apply byte budget to a candidate list of docs ({ id, updatedAt, data })
@@ -428,6 +550,9 @@ app.post('/api/sync/:namespace', requireDbReady, validateApiPin, async (req, res
             }
         }
 
+        // Process optional folderAliases sync
+        const aliasesPayload = req.body.aliases ? await syncNamespaceAliases(namespace, req.body.aliases) : null;
+
         // Fast return for push-only requests (limit: 0)
         if (isPushOnly) {
             return sendCompressedJson(req, res, {
@@ -435,7 +560,8 @@ app.post('/api/sync/:namespace', requireDbReady, validateApiPin, async (req, res
                 serverTime: Date.now(),
                 hasMore: false,
                 nextCursor: null,
-                totalUpdates: 0
+                totalUpdates: 0,
+                ...(aliasesPayload ? { aliases: aliasesPayload } : {})
             });
         }
 
@@ -490,6 +616,7 @@ app.post('/api/sync/:namespace', requireDbReady, validateApiPin, async (req, res
         }
 
         const { updatesForClient, hasMore, nextCursor } = applyByteBudget(candidateDocs, limit);
+        const syncedAliases = aliasesPayload || (!cursor && page === 0 ? await syncNamespaceAliases(namespace, null) : null);
 
         console.log(`[${namespace}] Pull: mode=${cursor ? 'cursor' : 'page:' + page} limit=${limit} sent=${updatesForClient.length} hasMore=${hasMore}`);
 
@@ -498,7 +625,8 @@ app.post('/api/sync/:namespace', requireDbReady, validateApiPin, async (req, res
             serverTime: Date.now(),
             hasMore,
             nextCursor,
-            totalUpdates
+            totalUpdates,
+            ...(syncedAliases ? { aliases: syncedAliases } : {})
         });
 
     } catch (e) {

@@ -6,7 +6,7 @@ const path = require('path');
 const zlib = require('zlib');
 const mongoose = require('mongoose');
 
-const VERSION = '1.5.4';
+const VERSION = '1.5.5';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const DB_FILE = path.join(__dirname, 'db.json');
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -239,6 +239,7 @@ const requireDbReady = (req, res, next) => {
 function normalizeIncomingItem(raw) {
     if (!raw || raw.id === undefined || raw.id === null) return null;
     const item = { ...raw, id: String(raw.id) };
+    delete item._syncedUpdatedAt;
     if (item.content === BOGUS_PLACEHOLDER) {
         item.content = '';
     }
@@ -318,6 +319,25 @@ function resolveArticleMerge(existingData, rawIncoming, serverNow) {
     // 2. Reject stale writes (older client timestamp must not overwrite newer server edits)
     if (incomingTs < existingTs) {
         return { action: 'skip' };
+    }
+
+    // 2b. Skip identical no-op writes when updatedAt matches (prevents WiredTiger MVCC
+    //     storage bloat and cascading re-pulls across devices)
+    if (incomingTs === existingTs) {
+        const sameMeta =
+            (existingData.folder || '') === (incoming.folder || '') &&
+            Boolean(existingData.deleted) === Boolean(incoming.deleted) &&
+            Boolean(existingData.starred) === Boolean(incoming.starred) &&
+            Boolean(existingData.archived) === Boolean(incoming.archived) &&
+            (existingData.title || '') === (incoming.title || '') &&
+            (existingData.archiveLink || '') === (incoming.archiveLink || '') &&
+            Number(existingData.contentUpdatedAt || 0) === incomingContentTs;
+        const sameContent =
+            existingContent.length === incomingContent.length &&
+            existingContent === incomingContent;
+        if (sameMeta && (sameContent || (serverComplete && !clientComplete))) {
+            return { action: 'skip' };
+        }
     }
 
     // 3. Content & Image Protection:

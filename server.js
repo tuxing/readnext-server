@@ -6,7 +6,7 @@ const path = require('path');
 const zlib = require('zlib');
 const mongoose = require('mongoose');
 
-const VERSION = '1.5.1';
+const VERSION = '1.5.2';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const DB_FILE = path.join(__dirname, 'db.json');
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -249,6 +249,13 @@ function normalizeIncomingItem(raw) {
     return item;
 }
 
+function hasEmbeddedImages(html) {
+    if (typeof html !== 'string' || !html) return false;
+    return html.includes('data:image/') ||
+        html.includes('data:binary/octet-stream;base64,') ||
+        html.includes('data:application/octet-stream;base64,');
+}
+
 /**
  * Merges an incoming client item against an existing server record.
  * - Uses logical `data.updatedAt` for LWW conflict resolution.
@@ -281,8 +288,8 @@ function resolveArticleMerge(existingData, rawIncoming, serverNow) {
 
     const serverComplete = existingContent.length >= CONTENT_THRESHOLD;
     const clientComplete = incomingContent.length >= CONTENT_THRESHOLD;
-    const serverHasImages = existingContent.includes('data:image/');
-    const clientHasImages = incomingContent.includes('data:image/');
+    const serverHasImages = hasEmbeddedImages(existingContent);
+    const clientHasImages = hasEmbeddedImages(incomingContent);
 
     // 1. Content Healing:
     //    (a) server has incomplete content, client brings full content; OR

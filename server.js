@@ -6,7 +6,7 @@ const path = require('path');
 const zlib = require('zlib');
 const mongoose = require('mongoose');
 
-const VERSION = '1.5.3';
+const VERSION = '1.5.4';
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const DB_FILE = path.join(__dirname, 'db.json');
 const MONGODB_URI = process.env.MONGODB_URI;
@@ -750,10 +750,38 @@ app.post('/api/reset/:namespace', requireDbReady, validateApiPin, async (req, re
         }
 
         let deletedArticles = 0;
+        let droppedCollection = false;
         if (mongoReady) {
             const delRes = await Article.deleteMany({ namespace });
             deletedArticles = delRes.deletedCount || 0;
             await NamespaceMeta.deleteOne({ namespace });
+
+            // Reclaim WiredTiger disk space on Atlas Free Tier (M0) by dropping empty collections
+            // and recreating their indexes (deleteMany alone leaves storageSize allocated).
+            const remainingArticles = await Article.countDocuments({});
+            if (remainingArticles === 0) {
+                try {
+                    await Article.collection.drop();
+                    droppedCollection = true;
+                } catch (dropErr) {
+                    if (dropErr && dropErr.code !== 26 && dropErr.codeName !== 'NamespaceNotFound') {
+                        console.warn(`[${namespace}] Article collection drop warning:`, dropErr.message);
+                    }
+                }
+                await Article.createIndexes();
+            }
+
+            const remainingMeta = await NamespaceMeta.countDocuments({});
+            if (remainingMeta === 0) {
+                try {
+                    await NamespaceMeta.collection.drop();
+                } catch (dropErr) {
+                    if (dropErr && dropErr.code !== 26 && dropErr.codeName !== 'NamespaceNotFound') {
+                        console.warn(`[${namespace}] NamespaceMeta collection drop warning:`, dropErr.message);
+                    }
+                }
+                await NamespaceMeta.createIndexes();
+            }
         } else {
             const nsMap = localIndex.get(namespace);
             deletedArticles = nsMap ? nsMap.size : 0;
@@ -762,8 +790,8 @@ app.post('/api/reset/:namespace', requireDbReady, validateApiPin, async (req, re
             flushLocalDbSync();
         }
 
-        console.log(`[${namespace}] RESET complete: deleted ${deletedArticles} articles and aliases`);
-        return res.json({ success: true, namespace, deletedArticles });
+        console.log(`[${namespace}] RESET complete: deleted ${deletedArticles} articles and aliases (droppedCollection=${droppedCollection})`);
+        return res.json({ success: true, namespace, deletedArticles, droppedCollection });
     } catch (e) {
         console.error('[Reset] Error:', e);
         return res.status(500).json({ success: false, error: e.message });

@@ -1,6 +1,6 @@
 {
     "name": "readnext-server",
-    "version": "1.5.3",
+    "version": "1.5.4",
     "description": "Local Sync Hub for ReadNext",
     "main": "server.js",
     "scripts": {
